@@ -1,3 +1,11 @@
+# BinanceMonitor 2.0-17
+
+## Bug Fixes
+
+- **Isolate HUD Preference Storage**: Moved HUD behavior preferences (`hideAtSnapshot`, `usesRotation`, `passthroughMode`, `keepInPlace`, position, appearance, and size) to a dedicated plist (`com.inighty.binancemonitor.hud.plist`) with automatic one-time migration, preventing `cfprefsd` flushes from overwriting HUD settings.
+- **Fix Hide at Snapshot**: Applied CoreAnimation `disableUpdateMask` capture protection directly across HUD layers (including blur and inverted backdrop subviews) alongside a hardened `ScreenshotInvisibleContainer`, ensuring screenshot and screen-recording hiding works reliably across iOS versions and live toggles.
+- **Sync Landscape Orientation**: Tracked active interface orientation independently and synced rotation/visibility state immediately on settings reload while preserving screenshot capture protection across portrait and landscape transitions.
+
 # BinanceMonitor 2.0-16
 
 ## Features & Improvements
