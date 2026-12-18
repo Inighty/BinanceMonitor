@@ -23,5 +23,7 @@ OBJC_EXTERN void SimulateMemoryPressure(void);
 #endif
 
 OBJC_EXTERN NSUserDefaults *GetStandardUserDefaults(void);
+OBJC_EXTERN NSMutableDictionary<NSString *, id> *LoadHUDUserDefaultsDictionary(void);
+OBJC_EXTERN BOOL SaveHUDUserDefaultsDictionary(NSDictionary<NSString *, id> *dictionary);
 
 NS_ASSUME_NONNULL_END

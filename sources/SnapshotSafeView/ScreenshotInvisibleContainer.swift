@@ -13,10 +13,17 @@ public class ScreenshotInvisibleContainer: UITextField {
     // MARK: - Private Properties
 
     private let hiddenContainerRecognizer = HiddenContainerRecognizer()
+    private static let capturePrivacyMask: UInt32 = (1 << 1) | (1 << 4)
+    private weak var cachedHiddenContainer: UIView?
 
     @objc
     public var hiddenContainer: UIView? {
-        try? hiddenContainerRecognizer.getHiddenContainer(from: self)
+        if let cached = cachedHiddenContainer {
+            return cached
+        }
+        let resolved = try? hiddenContainerRecognizer.getHiddenContainer(from: self)
+        cachedHiddenContainer = resolved
+        return resolved
     }
 
     // MARK: - Internal Properties
@@ -63,10 +70,29 @@ public class ScreenshotInvisibleContainer: UITextField {
     
     private func setupInitialState() {
         isSecureTextEntry = true
+        layoutIfNeeded()
         appendContent(to: hiddenContainer)
+        applyCapturePrivacy(hide: true)
 
         backgroundColor = .clear
         isUserInteractionEnabled = content.isUserInteractionEnabled
+    }
+
+    private func applyCapturePrivacy(hide: Bool) {
+        let targetMask: UInt32 = hide ? Self.capturePrivacyMask : 0
+        let setter = NSSelectorFromString("setDisableUpdateMask:")
+        let getter = NSSelectorFromString("disableUpdateMask")
+        let targets: [CALayer?] = [cachedHiddenContainer?.layer, content.layer]
+
+        for layer in targets {
+            guard let layer = layer, layer.responds(to: setter) else { continue }
+            if layer.responds(to: getter),
+               let current = layer.value(forKey: "disableUpdateMask") as? NSNumber,
+               current.uint32Value == targetMask {
+                continue
+            }
+            layer.setValue(NSNumber(value: targetMask), forKey: "disableUpdateMask")
+        }
     }
     
     private func activateLayoutConstraintsOfContent(to view: UIView) {
@@ -100,16 +126,19 @@ extension ScreenshotInvisibleContainer: ScreenshotInvisibleContainerProtocol {
         content.removeFromSuperview()
         content = newContent
         appendContent(to: hiddenContainer)
+        applyCapturePrivacy(hide: isSecureTextEntry)
     }
     
     @objc
     public func setupContainerAsHideContentInScreenshots() {
         isSecureTextEntry = true
+        applyCapturePrivacy(hide: true)
     }
     
     @objc
     public func setupContainerAsDisplayContentInScreenshots() {
         isSecureTextEntry = false
+        applyCapturePrivacy(hide: false)
     }
     
 }

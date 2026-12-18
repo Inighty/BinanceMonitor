@@ -56,20 +56,6 @@ static BOOL IsBinanceStandardToggleKey(NSString * _Nonnull key)
     return [keys containsObject:key];
 }
 
-static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
-{
-    BOOL removed = NO;
-    for (NSString *key in @[ @"singleLineMode", @"usesBitrate", @"usesArrowPrefixes", @"displayMode" ])
-    {
-        if ([userDefaults objectForKey:key] != nil)
-        {
-            [userDefaults removeObjectForKey:key];
-            removed = YES;
-        }
-    }
-    return removed;
-}
-
 @implementation RootViewController {
     NSMutableDictionary *_userDefaults;
     MainButton *_mainButton;
@@ -373,8 +359,23 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
     }
 
     // Reset custom user defaults
-    BOOL removed = [[NSFileManager defaultManager] removeItemAtPath:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) error:nil];
-    if (removed)
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *hudDefaultsPath = JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH);
+    NSString *legacyDefaultsPath = JBROOT_PATH_NSSTRING(LEGACY_USER_DEFAULTS_PATH);
+    BOOL hadAnyFile = NO;
+    BOOL removedAny = NO;
+    for (NSString *path in @[ hudDefaultsPath, legacyDefaultsPath ])
+    {
+        if ([fileManager fileExistsAtPath:path])
+        {
+            hadAnyFile = YES;
+            if ([fileManager removeItemAtPath:path error:nil])
+            {
+                removedAny = YES;
+            }
+        }
+    }
+    if (!hadAnyFile || removedAny)
     {
         // Terminate HUD
         [self setHUDEnabled:NO];
@@ -387,16 +388,13 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 - (void)loadUserDefaults:(BOOL)forceReload
 {
     if (forceReload || !_userDefaults) {
-        _userDefaults = [[NSDictionary dictionaryWithContentsOfFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH))] mutableCopy] ?: [NSMutableDictionary dictionary];
-        if (RemoveObsoleteHUDKeys(_userDefaults)) {
-            [_userDefaults writeToFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) atomically:YES];
-        }
+        _userDefaults = LoadHUDUserDefaultsDictionary();
     }
 }
 
 - (void)saveUserDefaults
 {
-    [_userDefaults writeToFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) atomically:YES];
+    SaveHUDUserDefaultsDictionary(_userDefaults ?: @{});
     PostHUDNotification(NOTIFY_RELOAD_HUD);
 }
 
@@ -427,7 +425,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setSelectedModeForCurrentOrientation:(HUDPresetPosition)selectedMode
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     // Remove some keys that are not persistent
     if ([self isLandscapeOrientation]) {
         [_userDefaults removeObjectForKey:HUDUserDefaultsKeyCurrentLandscapePositionY];
@@ -447,7 +445,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setPassthroughMode:(BOOL)passthroughMode
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     [_userDefaults setObject:@(passthroughMode) forKey:HUDUserDefaultsKeyPassthroughMode];
     [self saveUserDefaults];
 }
@@ -461,7 +459,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setUsesLargeFont:(BOOL)usesLargeFont
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     [_userDefaults setObject:@(usesLargeFont) forKey:HUDUserDefaultsKeyUsesLargeFont];
     [self saveUserDefaults];
 }
@@ -475,7 +473,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setUsesRotation:(BOOL)usesRotation
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     [_userDefaults setObject:@(usesRotation) forKey:HUDUserDefaultsKeyUsesRotation];
     [self saveUserDefaults];
 }
@@ -489,7 +487,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setUsesInvertedColor:(BOOL)usesInvertedColor
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     [_userDefaults setObject:@(usesInvertedColor) forKey:HUDUserDefaultsKeyUsesInvertedColor];
     [self saveUserDefaults];
 }
@@ -503,7 +501,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setKeepInPlace:(BOOL)keepInPlace
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     [_userDefaults setObject:@(keepInPlace) forKey:HUDUserDefaultsKeyKeepInPlace];
     [self saveUserDefaults];
 }
@@ -517,7 +515,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
 
 - (void)setHideAtSnapshot:(BOOL)hideAtSnapshot
 {
-    [self loadUserDefaults:NO];
+    [self loadUserDefaults:YES];
     [_userDefaults setObject:@(hideAtSnapshot) forKey:HUDUserDefaultsKeyHideAtSnapshot];
     [self saveUserDefaults];
 }
@@ -714,6 +712,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
         return;
     }
 
+    [self loadUserDefaults:YES];
     BOOL highlighted = [self settingHighlightedWithKey:key];
     [_userDefaults setObject:@(!highlighted) forKey:key];
     [self saveUserDefaults];
@@ -982,6 +981,7 @@ static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
     if (![_mainButton isEnabled]) return;
     log_debug(OS_LOG_DEFAULT, "- [RootViewController tapSettingsButton:%{public}@]", sender);
 
+    [self loadUserDefaults:YES];
     TSSettingsController *settingsViewController = [[TSSettingsController alloc] init];
     settingsViewController.delegate = self;
     settingsViewController.alreadyLaunched = _isRemoteHUDActive;

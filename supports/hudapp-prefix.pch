@@ -16,9 +16,11 @@
     #import "NSUserDefaults+Private.h"
 
 #if !TARGET_OS_SIMULATOR
-    #define USER_DEFAULTS_PATH @"/var/mobile/Library/Preferences/com.inighty.binancemonitor.plist"
+    #define LEGACY_USER_DEFAULTS_PATH @"/var/mobile/Library/Preferences/com.inighty.binancemonitor.plist"
+    #define USER_DEFAULTS_PATH @"/var/mobile/Library/Preferences/com.inighty.binancemonitor.hud.plist"
 #else
-    #define USER_DEFAULTS_PATH ([[NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject] stringByAppendingPathComponent:@"com.inighty.binancemonitor.plist"])
+    #define LEGACY_USER_DEFAULTS_PATH ([[NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject] stringByAppendingPathComponent:@"com.inighty.binancemonitor.plist"])
+    #define USER_DEFAULTS_PATH ([[NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject] stringByAppendingPathComponent:@"com.inighty.binancemonitor.hud.plist"])
 #endif
 #endif
 

@@ -21,15 +21,29 @@ struct HiddenContainerRecognizer {
 
     func getHiddenContainer(from view: UIView) throws -> UIView {
         let containerName = try getHiddenContainerTypeInStringRepresentation()
-        let containers = view.subviews.filter { subview in
-            type(of: subview).description() == containerName
+        if let container = view.subviews.first(where: { type(of: $0).description() == containerName }) {
+            return container
         }
 
-        guard let container = containers.first else {
-            throw Error.desiredContainerWasNotFound(containerName)
+        let fallbackNames = [
+            "_UITextLayoutCanvasView",
+            "_UITextFieldCanvasView",
+            "_UITextFieldContentView",
+        ]
+        for fallbackName in fallbackNames {
+            if let container = view.subviews.first(where: { type(of: $0).description() == fallbackName }) {
+                return container
+            }
         }
 
-        return container
+        if let container = view.subviews.first(where: {
+            let name = type(of: $0).description()
+            return name.contains("CanvasView") || name.contains("TextLayout")
+        }) {
+            return container
+        }
+
+        throw Error.desiredContainerWasNotFound(containerName)
     }
 
     func getHiddenContainerTypeInStringRepresentation() throws -> String {

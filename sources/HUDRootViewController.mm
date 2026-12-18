@@ -8,6 +8,7 @@
 #import <notify.h>
 #import <objc/runtime.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 
 #import "HUDPresetPosition.h"
 #import "HUDRootViewController.h"
@@ -35,26 +36,42 @@
 #define NOTIFY_UI_LOCKSTATE    "com.apple.springboard.lockstate"
 #define NOTIFY_LS_APP_CHANGED  "com.apple.LaunchServices.ApplicationsChanged"
 
+@interface CALayer (HUDSnapshotPrivacy)
+@property (assign, nonatomic) unsigned int disableUpdateMask;
+@end
+
+static const unsigned int kHUDLayerDisableUpdateMaskCapture = (1U << 1) | (1U << 4);
+
+static void ApplyLayerCapturePrivacy(CALayer * _Nullable layer, BOOL hideAtSnapshot)
+{
+    if (!layer)
+    {
+        return;
+    }
+    unsigned int targetMask = hideAtSnapshot ? kHUDLayerDisableUpdateMaskCapture : 0U;
+    if ([layer respondsToSelector:@selector(disableUpdateMask)] &&
+        [layer respondsToSelector:@selector(setDisableUpdateMask:)])
+    {
+        if (layer.disableUpdateMask != targetMask)
+        {
+            layer.disableUpdateMask = targetMask;
+        }
+    }
+    else if ([layer respondsToSelector:@selector(setDisableUpdateMask:)])
+    {
+        layer.disableUpdateMask = targetMask;
+    }
+}
+
 @interface HUDRootViewController (Internal)
+- (void)scheduleReloadUserDefaults;
 - (void)reloadUserDefaults;
 - (void)refreshHUDContent;
 - (void)updateHUDLabel;
+- (void)applyCaptureProtectionToLayers:(BOOL)hideAtSnapshot;
 - (void)updateOrientation:(UIInterfaceOrientation)orientation animateWithDuration:(NSTimeInterval)duration;
+- (void)setScreenLocked:(BOOL)isLocked;
 @end
-
-static BOOL RemoveObsoleteHUDKeys(NSMutableDictionary *userDefaults)
-{
-    BOOL removed = NO;
-    for (NSString *key in @[ @"singleLineMode", @"usesBitrate", @"usesArrowPrefixes", @"displayMode" ])
-    {
-        if ([userDefaults objectForKey:key] != nil)
-        {
-            [userDefaults removeObjectForKey:key];
-            removed = YES;
-        }
-    }
-    return removed;
-}
 
 static void LaunchServicesApplicationStateChanged
 (CFNotificationCenterRef center,
@@ -111,11 +128,13 @@ static void SpringBoardLockStatusChanged
 
         if (!isLocked)
         {
+            [rootViewController setScreenLocked:NO];
             [rootViewController.view setHidden:NO];
             [rootViewController refreshHUDContent];
         }
         else
         {
+            [rootViewController setScreenLocked:YES];
             [rootViewController.view setHidden:YES];
         }
     }
@@ -130,7 +149,7 @@ static void HUDDarwinNotificationReloadReceived
 {
     HUDRootViewController *rootViewController = (__bridge HUDRootViewController *)observer;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [rootViewController reloadUserDefaults];
+        [rootViewController scheduleReloadUserDefaults];
     });
 }
 
@@ -154,6 +173,7 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     UIBlurEffect *_blurEffect;
     UIVisualEffectView *_blurView;
     ScreenshotInvisibleContainer *_containerView;
+    UIView *_hiddenContainer;
     UIView *_contentView;
     HUDBackdropLabel *_hudLabel;
     UIImageView *_lockedView;
@@ -162,19 +182,32 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     UIImpactFeedbackGenerator *_impactFeedbackGenerator;
     UINotificationFeedbackGenerator *_notificationFeedbackGenerator;
     BOOL _isFocused;
+    BOOL _isScreenLocked;
     NSLayoutConstraint *_topConstraint;
     NSLayoutConstraint *_centerXConstraint;
     NSLayoutConstraint *_leadingConstraint;
     NSLayoutConstraint *_trailingConstraint;
     UIInterfaceOrientation _orientation;
+    UIInterfaceOrientation _activeInterfaceOrientation;
     FBSOrientationObserver *_orientationObserver;
+}
+
+- (void)setScreenLocked:(BOOL)isLocked
+{
+    _isScreenLocked = isLocked;
+}
+
+- (void)scheduleReloadUserDefaults
+{
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(reloadUserDefaults) object:nil];
+    [self performSelector:@selector(reloadUserDefaults) withObject:nil afterDelay:0.0];
 }
 
 - (void)registerNotifications
 {
     int token;
     notify_register_dispatch(NOTIFY_RELOAD_HUD, &token, dispatch_get_main_queue(), ^(int token) {
-        [self reloadUserDefaults];
+        [self scheduleReloadUserDefaults];
     });
 
     CFNotificationCenterRef darwinCenter = CFNotificationCenterGetDarwinNotifyCenter();
@@ -223,7 +256,9 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
         [keyPath isEqualToString:HUDUserDefaultsKeyRealCustomOffsetX] ||
         [keyPath isEqualToString:HUDUserDefaultsKeyRealCustomOffsetY])
     {
-        [self reloadUserDefaults];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self scheduleReloadUserDefaults];
+        });
     }
 }
 
@@ -231,28 +266,65 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
 {
     if (forceReload || !_userDefaults)
     {
-        _userDefaults = [[NSDictionary dictionaryWithContentsOfFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH))] mutableCopy] ?: [NSMutableDictionary dictionary];
-        if (RemoveObsoleteHUDKeys(_userDefaults))
-        {
-            [_userDefaults writeToFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) atomically:YES];
-            [[NSFileManager defaultManager] setAttributes:@{
-                NSFileOwnerAccountID: @501,
-                NSFileGroupOwnerAccountID: @501,
-            } ofItemAtPath:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) error:nil];
-        }
+        _userDefaults = LoadHUDUserDefaultsDictionary();
     }
 }
 
 - (void)saveUserDefaults
 {
-    BOOL wroteSucceed = [_userDefaults writeToFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) atomically:YES];
+    BOOL wroteSucceed = SaveHUDUserDefaultsDictionary(_userDefaults ?: @{});
     if (wroteSucceed) {
-        [[NSFileManager defaultManager] setAttributes:@{
-            NSFileOwnerAccountID: @501,
-            NSFileGroupOwnerAccountID: @501,
-        } ofItemAtPath:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH)) error:nil];
         notify_post(NOTIFY_RELOAD_APP);
     }
+}
+
+- (void)applyCaptureProtectionToLayers:(BOOL)hideAtSnapshot
+{
+    ApplyLayerCapturePrivacy(self.view.layer, hideAtSnapshot);
+    ApplyLayerCapturePrivacy(_contentView.layer, hideAtSnapshot);
+    ApplyLayerCapturePrivacy(_hiddenContainer.layer, hideAtSnapshot);
+    ApplyLayerCapturePrivacy(_blurView.layer, hideAtSnapshot);
+    for (UIView *subview in _blurView.subviews) {
+        ApplyLayerCapturePrivacy(subview.layer, hideAtSnapshot);
+    }
+    ApplyLayerCapturePrivacy(_hudLabel.layer, hideAtSnapshot);
+    for (UIView *subview in _hudLabel.subviews) {
+        ApplyLayerCapturePrivacy(subview.layer, hideAtSnapshot);
+    }
+}
+
+- (void)applyCaptureProtection:(BOOL)hideAtSnapshot
+{
+    if (hideAtSnapshot) {
+        [_containerView setupContainerAsHideContentInScreenshots];
+    } else {
+        [_containerView setupContainerAsDisplayContentInScreenshots];
+    }
+    [self applyCaptureProtectionToLayers:hideAtSnapshot];
+}
+
+- (UIInterfaceOrientation)currentInterfaceOrientation
+{
+    if (_activeInterfaceOrientation != UIInterfaceOrientationUnknown) {
+        return _activeInterfaceOrientation;
+    }
+    if (_orientationObserver && [_orientationObserver respondsToSelector:@selector(activeInterfaceOrientation)]) {
+        UIInterfaceOrientation observed = (UIInterfaceOrientation)[_orientationObserver activeInterfaceOrientation];
+        if (observed != UIInterfaceOrientationUnknown) {
+            _activeInterfaceOrientation = observed;
+            return observed;
+        }
+    }
+    return UIInterfaceOrientationPortrait;
+}
+
+- (BOOL)shouldHideInCurrentOrientation
+{
+    if ([self usesRotation]) {
+        return NO;
+    }
+    UIInterfaceOrientation currentOrientation = [self currentInterfaceOrientation];
+    return (currentOrientation != UIInterfaceOrientationPortrait && currentOrientation != UIInterfaceOrientationUnknown);
 }
 
 - (void)reloadUserDefaults
@@ -278,31 +350,39 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     [_lockedView setHidden:usesInvertedColor];
 
     BOOL hideAtSnapshot = [self hideAtSnapshot];
-    if (hideAtSnapshot) {
-        [_containerView setupContainerAsHideContentInScreenshots];
-    } else {
-        [_containerView setupContainerAsDisplayContentInScreenshots];
-    }
+    [self applyCaptureProtection:hideAtSnapshot];
 
     [[TSBinancePositionService sharedService] reloadConfiguration];
-    [self refreshHUDContent];
 
     [self removeAllAnimations];
     [self resetGestureRecognizers];
+
+    UIInterfaceOrientation targetOrientation = [self currentInterfaceOrientation];
+    [self updateOrientation:targetOrientation animateWithDuration:0.0];
     [self updateViewConstraints];
+    [self refreshHUDContent];
+    [self applyCaptureProtectionToLayers:hideAtSnapshot];
 
-    if (!_isFocused) {
-        [self onFocus:_contentView];
+    if (![self shouldHideInCurrentOrientation]) {
+        if (!_isFocused) {
+            [self onFocus:_contentView];
+        } else {
+            [self keepFocus:_contentView];
+        }
+
+        [self performSelector:@selector(onBlur:) withObject:_contentView afterDelay:IDLE_INTERVAL];
     } else {
-        [self keepFocus:_contentView];
+        _contentView.alpha = 0.0;
     }
-
-    [self performSelector:@selector(onBlur:) withObject:_contentView afterDelay:IDLE_INTERVAL];
 }
 
 + (BOOL)passthroughMode
 {
-    return [[[NSDictionary dictionaryWithContentsOfFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH))] objectForKey:HUDUserDefaultsKeyPassthroughMode] boolValue];
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:(JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH))];
+    if (!dict) {
+        dict = [NSDictionary dictionaryWithContentsOfFile:(JBROOT_PATH_NSSTRING(LEGACY_USER_DEFAULTS_PATH))];
+    }
+    return [[dict objectForKey:HUDUserDefaultsKeyPassthroughMode] boolValue];
 }
 
 - (BOOL)isLandscapeOrientation
@@ -450,14 +530,25 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
 {
     self = [super init];
     if (self) {
+        _orientation = UIInterfaceOrientationUnknown;
+        _activeInterfaceOrientation = UIInterfaceOrientationUnknown;
         _constraints = [NSMutableArray array];
         [self registerNotifications];
         _orientationObserver = [[objc_getClass("FBSOrientationObserver") alloc] init];
         __weak HUDRootViewController *weakSelf = self;
         [_orientationObserver setHandler:^(FBSOrientationUpdate *orientationUpdate) {
-            HUDRootViewController *strongSelf = weakSelf;
+            UIInterfaceOrientation newOrientation = (UIInterfaceOrientation)orientationUpdate.orientation;
+            NSTimeInterval duration = orientationUpdate.duration;
             dispatch_async(dispatch_get_main_queue(), ^{
-                [strongSelf updateOrientation:(UIInterfaceOrientation)orientationUpdate.orientation animateWithDuration:orientationUpdate.duration];
+                HUDRootViewController *strongSelf = weakSelf;
+                if (!strongSelf) {
+                    return;
+                }
+                strongSelf->_activeInterfaceOrientation = newOrientation;
+                if (!strongSelf.isViewLoaded) {
+                    return;
+                }
+                [strongSelf updateOrientation:newOrientation animateWithDuration:duration];
             });
         }];
     }
@@ -509,10 +600,10 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     _blurView.layer.masksToBounds = YES;
     _blurView.translatesAutoresizingMaskIntoConstraints = NO;
     _containerView = [[ScreenshotInvisibleContainer alloc] initWithContent:_blurView];
-    UIView *hiddenContainer = _containerView.hiddenContainer;
-    if (hiddenContainer) {
-        hiddenContainer.translatesAutoresizingMaskIntoConstraints = NO;
-        [_contentView addSubview:hiddenContainer];
+    _hiddenContainer = _containerView.hiddenContainer;
+    if (_hiddenContainer) {
+        _hiddenContainer.translatesAutoresizingMaskIntoConstraints = NO;
+        [_contentView addSubview:_hiddenContainer];
     } else {
         [_contentView addSubview:_blurView];
     }
@@ -569,6 +660,12 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     [self removeAllAnimations];
     [self resetGestureRecognizers];
     [self updateViewConstraints];
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    [self applyCaptureProtectionToLayers:[self hideAtSnapshot]];
 }
 
 - (void)updateViewConstraints
@@ -764,6 +861,8 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     CGFloat topTrans = CGRectGetHeight(view.bounds) * (scaleFactor / 2);
     CGFloat leadingTrans = (isCentered ? 0 : (selectedMode == HUDPresetPositionTopLeft ? CGRectGetWidth(view.bounds) * (scaleFactor / 2) : -CGRectGetWidth(view.bounds) * (scaleFactor / 2)));
 
+    BOOL shouldHide = [self shouldHideInCurrentOrientation];
+
     if (beginFromInitialState)
         [view setTransform:CGAffineTransformIdentity];
 
@@ -774,9 +873,9 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
             view.transform = CGAffineTransformScale(transform, 1.0 + scaleFactor, 1.0 + scaleFactor);
         }
 
-        view.alpha = 1.0;
+        view.alpha = shouldHide ? 0.0 : 1.0;
     } completion:^(BOOL finished) {
-        if (blurWhenDone) {
+        if (blurWhenDone && !shouldHide) {
             [self performSelector:@selector(onBlur:) withObject:view afterDelay:IDLE_INTERVAL];
         }
     }];
@@ -795,9 +894,11 @@ static const CACornerMask kCornerMaskAll = kCALayerMinXMinYCorner | kCALayerMaxX
     _isFocused = NO;
     [self refreshHUDContent];
 
+    BOOL shouldHide = [self shouldHideInCurrentOrientation];
+
     [UIView animateWithDuration:duration delay:0.0 usingSpringWithDamping:1.0 initialSpringVelocity:1.0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
         view.transform = CGAffineTransformIdentity;
-        view.alpha = HUD_INACTIVE_OPACITY;
+        view.alpha = shouldHide ? 0.0 : HUD_INACTIVE_OPACITY;
     } completion:nil];
 }
 
@@ -948,44 +1049,69 @@ static inline CGFloat orientationAngle(UIInterfaceOrientation orientation)
 
 static inline CGRect orientationBounds(UIInterfaceOrientation orientation, CGRect bounds)
 {
+    CGFloat shortSide = MIN(bounds.size.width, bounds.size.height);
+    CGFloat longSide = MAX(bounds.size.width, bounds.size.height);
     switch (orientation) {
         case UIInterfaceOrientationLandscapeLeft:
         case UIInterfaceOrientationLandscapeRight:
-            return CGRectMake(0, 0, bounds.size.height, bounds.size.width);
+            return CGRectMake(0, 0, longSide, shortSide);
         default:
-            return bounds;
+            return CGRectMake(0, 0, shortSide, longSide);
     }
 }
 
 - (void)updateOrientation:(UIInterfaceOrientation)orientation animateWithDuration:(NSTimeInterval)duration
 {
+    if (orientation != UIInterfaceOrientationUnknown) {
+        _activeInterfaceOrientation = orientation;
+    }
+
     BOOL usesRotation = [self usesRotation];
 
     if (!usesRotation)
     {
-        [self onBlur:_contentView duration:0];
+        if (_orientation != UIInterfaceOrientationPortrait && _orientation != UIInterfaceOrientationUnknown) {
+            _orientation = UIInterfaceOrientationPortrait;
+            CGRect portraitBounds = orientationBounds(UIInterfaceOrientationPortrait, [UIScreen mainScreen].bounds);
+            [self.view setBounds:portraitBounds];
+            [self.view setTransform:CGAffineTransformIdentity];
+            [self.view setNeedsUpdateConstraints];
+        }
 
-        if (orientation == UIInterfaceOrientationPortrait)
-        {
+        BOOL isPortrait = (orientation == UIInterfaceOrientationPortrait || orientation == UIInterfaceOrientationUnknown);
+        if (!isPortrait || duration > 0.0) {
+            [self onBlur:_contentView duration:0];
+        }
+
+        CGFloat targetAlpha = isPortrait
+            ? (_isFocused ? 1.0 : HUD_INACTIVE_OPACITY)
+            : 0.0;
+
+        if (duration > 0.0) {
             __weak typeof(self) weakSelf = self;
             [UIView animateWithDuration:duration animations:^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
-                strongSelf->_contentView.alpha = strongSelf->_isFocused ? 1.0 : HUD_INACTIVE_OPACITY;
+                if (!strongSelf) return;
+                strongSelf->_contentView.alpha = targetAlpha;
             }];
-        }
-        else
-        {
-            __weak typeof(self) weakSelf = self;
-            [UIView animateWithDuration:duration animations:^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                strongSelf->_contentView.alpha = 0.0;
-            }];
+        } else {
+            _contentView.alpha = targetAlpha;
         }
 
+        [self applyCaptureProtectionToLayers:[self hideAtSnapshot]];
         return;
     }
 
+    if (orientation == UIInterfaceOrientationUnknown) {
+        orientation = UIInterfaceOrientationPortrait;
+    }
+
     if (orientation == _orientation) {
+        CGFloat targetAlpha = _isFocused ? 1.0 : HUD_INACTIVE_OPACITY;
+        if (_contentView.alpha < targetAlpha) {
+            _contentView.alpha = targetAlpha;
+        }
+        [self applyCaptureProtectionToLayers:[self hideAtSnapshot]];
         return;
     }
 
@@ -993,19 +1119,36 @@ static inline CGRect orientationBounds(UIInterfaceOrientation orientation, CGRec
     [self cancelPreviousPerformRequestsWithTarget:_contentView];
 
     CGRect bounds = orientationBounds(orientation, [UIScreen mainScreen].bounds);
-    [self.view setNeedsUpdateConstraints];
-    [self.view setHidden:YES];
-    [self.view setBounds:bounds];
-
     [self resetGestureRecognizers];
-    [self onBlur:_contentView duration:duration];
 
-    __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:duration animations:^{
-        [weakSelf.view setTransform:CGAffineTransformMakeRotation(orientationAngle(orientation))];
-    } completion:^(BOOL finished) {
-        [weakSelf.view setHidden:NO];
-    }];
+    if (duration > 0.0) {
+        [self.view setNeedsUpdateConstraints];
+        [self.view setHidden:YES];
+        [self.view setBounds:bounds];
+        [self onBlur:_contentView duration:duration];
+
+        __weak typeof(self) weakSelf = self;
+        [UIView animateWithDuration:duration animations:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.view setTransform:CGAffineTransformMakeRotation(orientationAngle(orientation))];
+        } completion:^(BOOL finished) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!strongSelf->_isScreenLocked) {
+                [strongSelf.view setHidden:NO];
+            }
+            [strongSelf applyCaptureProtectionToLayers:[strongSelf hideAtSnapshot]];
+        }];
+    } else {
+        [self.view setBounds:bounds];
+        [self.view setTransform:CGAffineTransformMakeRotation(orientationAngle(orientation))];
+        [self.view setNeedsUpdateConstraints];
+        if (!_isScreenLocked) {
+            [self.view setHidden:NO];
+        }
+        [self applyCaptureProtectionToLayers:[self hideAtSnapshot]];
+    }
 }
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations

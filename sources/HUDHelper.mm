@@ -6,6 +6,7 @@
 //
 
 #import <spawn.h>
+#import <unistd.h>
 #import <notify.h>
 #import <mach-o/dyld.h>
 
@@ -270,4 +271,99 @@ void PostHUDNotification(const char *name)
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), cfName, NULL, NULL, YES);
         CFRelease(cfName);
     }
+}
+
+static NSArray<NSString *> *HUDManagedPreferenceKeys(void)
+{
+    static NSArray<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = @[
+            HUDUserDefaultsKeySelectedMode,
+            HUDUserDefaultsKeySelectedModeLandscape,
+            HUDUserDefaultsKeyCurrentPositionY,
+            HUDUserDefaultsKeyCurrentLandscapePositionY,
+            HUDUserDefaultsKeyPassthroughMode,
+            HUDUserDefaultsKeyUsesLargeFont,
+            HUDUserDefaultsKeyUsesRotation,
+            HUDUserDefaultsKeyUsesInvertedColor,
+            HUDUserDefaultsKeyKeepInPlace,
+            HUDUserDefaultsKeyHideAtSnapshot,
+        ];
+    });
+    return keys;
+}
+
+static BOOL RemoveObsoleteHUDPreferenceKeys(NSMutableDictionary<NSString *, id> *userDefaults)
+{
+    BOOL removed = NO;
+    for (NSString *key in @[ @"singleLineMode", @"usesBitrate", @"usesArrowPrefixes", @"displayMode" ])
+    {
+        if ([userDefaults objectForKey:key] != nil)
+        {
+            [userDefaults removeObjectForKey:key];
+            removed = YES;
+        }
+    }
+    return removed;
+}
+
+NSMutableDictionary<NSString *, id> *LoadHUDUserDefaultsDictionary(void)
+{
+    NSString *path = JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH);
+    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (existing)
+    {
+        NSMutableDictionary<NSString *, id> *mutableCopy = [existing mutableCopy];
+        if (RemoveObsoleteHUDPreferenceKeys(mutableCopy))
+        {
+            SaveHUDUserDefaultsDictionary(mutableCopy);
+        }
+        return mutableCopy;
+    }
+
+    NSMutableDictionary<NSString *, id> *migrated = [NSMutableDictionary dictionary];
+    NSDictionary *legacy = [NSDictionary dictionaryWithContentsOfFile:(JBROOT_PATH_NSSTRING(LEGACY_USER_DEFAULTS_PATH))];
+    if (legacy)
+    {
+        BOOL migratedAny = NO;
+        for (NSString *key in HUDManagedPreferenceKeys())
+        {
+            id value = [legacy objectForKey:key];
+            if (value != nil)
+            {
+                migrated[key] = value;
+                migratedAny = YES;
+            }
+        }
+        if (migratedAny)
+        {
+            SaveHUDUserDefaultsDictionary(migrated);
+        }
+    }
+
+    return migrated;
+}
+
+BOOL SaveHUDUserDefaultsDictionary(NSDictionary<NSString *, id> *dictionary)
+{
+    NSString *path = JBROOT_PATH_NSSTRING(USER_DEFAULTS_PATH);
+    NSString *parentDir = [path stringByDeletingLastPathComponent];
+    if (parentDir.length > 0)
+    {
+        [[NSFileManager defaultManager] createDirectoryAtPath:parentDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+
+    BOOL wroteSucceed = [dictionary writeToFile:path atomically:YES];
+    if (wroteSucceed)
+    {
+        NSMutableDictionary<NSFileAttributeKey, id> *attrs = [NSMutableDictionary dictionaryWithObject:@(0644) forKey:NSFilePosixPermissions];
+        if (geteuid() == 0)
+        {
+            attrs[NSFileOwnerAccountID] = @501;
+            attrs[NSFileGroupOwnerAccountID] = @501;
+        }
+        [[NSFileManager defaultManager] setAttributes:attrs ofItemAtPath:path error:nil];
+    }
+    return wroteSucceed;
 }
